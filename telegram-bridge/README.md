@@ -47,7 +47,7 @@ python3 telegram.py status    # 看 owner 有没有绑定、队列状态
 
 图片 / 视频：worker 生成后存到 `outgoing/`，outbox 行带
 `image_path` 或 `video_path`（绝对路径）。视频约 10 秒、一次 1 段，
-`sendVideo` 尚未实测。
+`sendVideo` 已实测（2026-12-08 18:35）。
 
 ## 命令一览
 
@@ -119,3 +119,31 @@ stale processing 回收时同时清掉唤醒去重 hash。常驻进程单实例�
 阻塞等消息。hook 由系统托管，机器重启后自动恢复并拉起常驻进程。部署时曾踩坑：
 看门狗启动常驻进程时没关掉 hook 锁的 fd，常驻进程继承了排他锁，导致之后每轮
 hook 都抢不到锁直接退出——修法是在启动命令后加 `9>&-`。
+
+## 代码审计修复（2026-12-09）
+
+2026-12-09 下午做了一次只读代码审计，发现 3 个严重 + 5 个重要 + 8 个轻微
+问题，全部已修（备份在 `~/workspace/.backup-20261209-auditfix/`）：
+
+- 看门狗死锁：stale processing 恢复以前只在 pending 为空时才做，而
+  handle_pending 看到 processing 存在就直接返回——worker 死后又有新消息进来
+  就永久卡死。现在恢复改成追加（`cat >>`，不用 `mv`）且不限 pending 是否为空，
+  还加了“没有 warm worker 在岗”才回收的保护。
+- drain 竞态：drain 以前用旧快照全量重写 outbox，worker 同一刻追加的回复会被
+  覆盖掉。现在 worker 只能用 `telegram.py append-outbox`（持 outbox 锁追加）
+  写 outbox；drain 重写前会重读文件，只删自己实际发出或丢弃的行。
+- offset 窗口：offset 以前每轮无条件保存，消息还在合并槽里、进程死掉就丢；
+  反过来崩在保存之前又会重复回复。现在合并槽落盘（`data/merge_buffer.json`，
+  0600），offset 只在槽为空时才推进；重取的消息用 message_id 去重，槽里已
+  有的 message_id 不会重复合并。
+- 看门狗假重启：心跳过期但 poller 锁还在，说明进程活着只是慢（长 drain 或
+  typing 刷新拖住了循环），不再重启、不烧 burst 配额；启动后 2 秒验证进程是
+  否真的起来了；typing 的 sendChatAction 超时从 15 秒改成 5 秒，心跳在
+  drain 之前先写一次。
+- 静默丢弃：没 chat_id 的行以前直接跳过没日志，现在会记一条 dropped 到
+  sent.jsonl；没文字的位置/联系人/贴纸消息以前直接跳过，现在会记一条日志；
+  offset 文件改成原子写；sendMessage 的分块只算一次。
+- 日志和历史文件现在会轮转：poller.log 超 2MB 留最后 2000 行，sent /
+  processed / chat_history 超 2000 行留最后 1000 行（常驻进程每小时检查一次）。
+- worker 提示词：stale processing 判断改成 ctime（不要用 mtime），恢复用追加
+  不用 mv；写 outbox 必须用 `append-outbox` 命令。
