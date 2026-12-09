@@ -9,10 +9,13 @@
 # the marker; defaults to now + 300.
 set -u
 DURATION="${1:-600}"
+# Reject a non-numeric duration instead of dying inside $(( )) (audit #13).
+case "$DURATION" in ''|*[!0-9]*) echo "wait-pending: bad duration '$DURATION'" >&2; exit 1 ;; esac
 END=$(( $(date +%s) + DURATION ))
-STATE=/home/hatch/hooks/state
-PENDING=/home/hatch/workspace/telegram-bridge/data/pending.jsonl
+STATE=$HOME/hooks/state
+PENDING=$HOME/workspace/telegram-bridge/data/pending.jsonl
 MARKER=$STATE/telegram-warm.json
+mkdir -p "$STATE"
 UNTIL="${WARM_UNTIL:-$(( $(date +%s) + 300 ))}"
 while [ "$(date +%s)" -lt "$END" ]; do
   NOW=$(date +%s)
