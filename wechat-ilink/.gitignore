@@ -1,0 +1,8 @@
+data/credentials.json
+data/context_tokens.json
+data/sync_buf.txt
+data/*.jsonl
+data/*.log
+config.json
+__pycache__/
+data/poller.*
