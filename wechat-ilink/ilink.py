@@ -136,13 +136,17 @@ SYNC_BUF_PATH = DATA_DIR / "sync_buf.txt"
 CONTEXT_TOKENS_PATH = DATA_DIR / "context_tokens.json"
 PENDING_PATH = DATA_DIR / "pending.jsonl"
 PROCESSING_PATH = DATA_DIR / "processing.jsonl"
+PROCESSED_PATH = DATA_DIR / "processed.jsonl"
 OUTBOX_PATH = DATA_DIR / "outbox.jsonl"
 SENT_PATH = DATA_DIR / "sent.jsonl"
+CHAT_HISTORY_PATH = DATA_DIR / "chat_history.jsonl"
+MERGE_BUFFER_PATH = DATA_DIR / "merge_buffer.json"
 
 # Resident poller ("serve" mode) state files. `poll --daemon` holds one
 # getupdates long-poll continuously; the hook watchdog supervises it via
 # the pidfile + heartbeat and restarts it when it dies.
 POLLER_PIDFILE = DATA_DIR / "poller.pid"
+POLLER_LOG = DATA_DIR / "poller.log"
 POLLER_LOCK = DATA_DIR / "poller.lock"
 POLLER_HEARTBEAT = DATA_DIR / "poller.heartbeat.json"
 POLLER_STATUS = DATA_DIR / "poller.status.json"
@@ -360,7 +364,10 @@ class ILinkClient:
         if errcode == SESSION_EXPIRED_ERRCODE or ret == SESSION_EXPIRED_ERRCODE:
             raise SessionExpired(f"session expired (errcode -14) at {where}; re-run setup")
         if errcode not in (None, 0) or ret not in (None, 0):
-            raise ILinkError(f"{where} failed: ret={ret} errcode={errcode} data={data}", errcode)
+            # Log only ret/errcode, never the full response body: a server
+            # could echo sensitive fields into it and they would land in
+            # the log (audit #17).
+            raise ILinkError(f"{where} failed: ret={ret} errcode={errcode}", errcode)
         return data
 
     # ---- auth ----
@@ -554,7 +561,7 @@ class ILinkClient:
             # Server requires ilink_user_id for getconfig (ret=-2 otherwise).
             payload["ilink_user_id"] = self.ilink_user_id
             payload["base_info"]["ilink_user_id"] = self.ilink_user_id
-        data = self._post("ilink/bot/getconfig", payload, 10)
+        data = self._post("ilink/bot/getconfig", payload, 5)
         return self._check(data, "getconfig")
 
     def send_typing(self, to_user_id: str, context_token: str, status: int = 1) -> dict | None:
@@ -575,7 +582,10 @@ class ILinkClient:
             payload["ilink_user_id"] = self.ilink_user_id
             payload["base_info"]["ilink_user_id"] = self.ilink_user_id
         try:
-            data = self._post("ilink/bot/sendtyping", payload, 10)
+            # Typing is cosmetic: keep the timeout short so a slow network
+            # cannot stall the poll loop for ~20s and starve the heartbeat
+            # (audit #7). The refresh is best-effort anyway.
+            data = self._post("ilink/bot/sendtyping", payload, 5)
             return self._check(data, "sendtyping")
         except Exception as e:  # noqa: BLE001
             log(f"send_typing: failed ({e}), continuing anyway")
@@ -647,8 +657,12 @@ def load_sync_buf() -> str:
 
 
 def save_sync_buf(buf: str) -> None:
+    # Atomic write (tmp + os.replace): a crash mid-write must not leave a
+    # truncated cursor behind (audit #9).
     SYNC_BUF_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SYNC_BUF_PATH.write_text(buf or "", encoding="utf-8")
+    tmp = SYNC_BUF_PATH.with_suffix(SYNC_BUF_PATH.suffix + ".tmp")
+    tmp.write_text(buf or "", encoding="utf-8")
+    os.replace(tmp, SYNC_BUF_PATH)
 
 
 def load_context_tokens() -> dict:
@@ -706,10 +720,12 @@ def extract_text(msg: dict) -> tuple[str, list[str]]:
 
 
 def is_allowed(from_user_id: str, allow_from: list[str]) -> bool:
-    """Empty allow_from = allow everyone (prototype default, warns). Exact match,
-    or prefix match when the entry has no '@im.wechat' suffix."""
+    """Fail-CLOSED: an empty allow_from allows NOBODY. A missing or broken
+    config.json must never open the bridge to strangers (audit #6).
+    Exact match, or prefix match when the entry has no '@im.wechat' suffix."""
     if not allow_from:
-        return True
+        log("SECURITY: allow_from is empty — refusing all senders (fail-closed)")
+        return False
     short = from_user_id.split("@")[0]
     for entry in allow_from:
         if entry == from_user_id or entry == short:
@@ -717,40 +733,86 @@ def is_allowed(from_user_id: str, allow_from: list[str]) -> bool:
     return False
 
 
+def dedup_key_for(from_user_id: str, context_token: str, text: str) -> str:
+    """Stable dedup key for one inbound message. Shared by _process_msgs
+    and MergeBuffer so a re-fetched message and the pending record it
+    produced always compute the same key (audit #4)."""
+    return hashlib.sha256(
+        f"{from_user_id}|{context_token}|{text}".encode("utf-8")
+    ).hexdigest()
+
+
 class MergeBuffer:
     """Merge rapid consecutive messages from the same sender before queueing.
 
     Rationale: people send "你好" / "帮我..." / "明天..." as 3 bubbles in
     a few seconds. Answering each separately is noisy and wastes a round-trip.
+
+    The buffer is DURABLE (audit #3): every mutation is persisted to
+    data/merge_buffer.json (0600) and reloaded on startup, so a message
+    that arrived but is still inside the merge window survives a crash or
+    VM restart — the cursor may already have advanced past it, and the
+    in-memory-only buffer used to be the one place it could be lost.
     """
 
-    def __init__(self, window_seconds: float):
+    def __init__(self, window_seconds: float, persist_path: Path | None = None):
         self.window = window_seconds
-        self.buf: dict[str, dict] = {}  # user_id -> {texts, first_ts, last_ts, context_token, count}
+        self.persist_path = persist_path
+        self.buf: dict[str, dict] = {}  # user_id -> {texts, first_ts, last_ts, context_token, count, notes, dedup_keys}
+        self._load()
 
-    def add(self, msg: dict) -> dict | None:
-        """Add a message. Returns a flushed record if another sender's message
-        forces the previous sender's buffer out, else None."""
+    def _load(self) -> None:
+        if not self.persist_path:
+            return
+        try:
+            data = json.loads(self.persist_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            return
+        if isinstance(data, dict):
+            buf = data.get("buf")
+            if isinstance(buf, dict) and all(isinstance(v, dict) for v in buf.values()):
+                self.buf = buf
+                log(f"merge buffer restored: {len(self.buf)} sender(s) pending")
+
+    def _save(self) -> None:
+        if not self.persist_path:
+            return
+        try:
+            _atomic_write_json(self.persist_path, {"buf": self.buf}, sensitive=True)
+        except OSError as e:
+            log(f"WARN: could not persist merge buffer ({e})")
+
+    def empty(self) -> bool:
+        return not self.buf
+
+    def add(self, msg: dict) -> list[dict]:
+        """Add a message. Returns the list of records flushed because a
+        different sender arrived (possibly empty)."""
         user = msg.get("from_user_id") or ""
         text, notes = extract_text(msg)
         now = time.time()
-        flushed = None
+        flushed: list[dict] = []
         if user not in self.buf:
-            # A different sender arrived: flush any other pending buffer first.
+            # A different sender arrived: flush ALL other pending buffers
+            # first (audit #18 — the old code only flushed the first one).
             for other in list(self.buf):
-                flushed = self.flush(other)
-                break
+                rec = self.flush(other)
+                if rec:
+                    flushed.append(rec)
             self.buf[user] = {"texts": [], "first_ts": now, "last_ts": now,
                               "context_token": msg.get("context_token") or "",
-                              "count": 0, "notes": []}
+                              "count": 0, "notes": [], "dedup_keys": []}
         slot = self.buf[user]
         if text:
             slot["texts"].append(text)
         slot["notes"].extend(notes)
         slot["last_ts"] = now
         slot["count"] += 1
+        slot.setdefault("dedup_keys", []).append(
+            dedup_key_for(user, msg.get("context_token") or "", text))
         if msg.get("context_token"):
             slot["context_token"] = msg["context_token"]
+        self._save()
         return flushed
 
     def due(self, now: float | None = None) -> list[dict]:
@@ -762,6 +824,7 @@ class MergeBuffer:
         slot = self.buf.pop(user_id, None)
         if not slot:
             return None
+        self._save()
         return {
             "id": uuid.uuid4().hex[:16],
             "ts": utcnow_iso(),
@@ -770,10 +833,13 @@ class MergeBuffer:
             "merged_count": slot["count"],
             "context_token": slot["context_token"],
             "notes": sorted(set(slot["notes"])),
+            "dedup_keys": sorted(set(slot.get("dedup_keys") or [])),
         }
 
     def flush_all(self) -> list[dict]:
-        return [r for r in (self.flush(u) for u in list(self.buf)) if r]
+        out = [r for r in (self.flush(u) for u in list(self.buf)) if r]
+        self._save()
+        return out
 
 
 def enqueue_pending(record: dict) -> None:
@@ -792,11 +858,19 @@ def _typing_start(client, record: dict) -> None:
         pass
 
 
+def _outbox_row_sig(row: dict) -> str:
+    """Stable identity for one outbox row: its idempotency key, or the whole
+    row content when no key is present."""
+    return str(row.get("key") or json.dumps(row, sort_keys=True, ensure_ascii=False))
+
+
 def drain_outbox(client: ILinkClient) -> tuple[int, int]:
     """Send everything in data/outbox.jsonl. Returns (sent, failed-kept).
 
     Takes an exclusive file lock so the hook's drain and the worker's
     drain after writing outbox can never read/send the same rows twice.
+    Appends by the worker must go through `append-outbox`, which takes
+    the same lock; the re-read below is the second line of defence.
     """
     lock_path = DATA_DIR / "outbox.lock"
     with open(lock_path, "w") as lock_f:
@@ -811,19 +885,26 @@ def _drain_outbox_inner(client: ILinkClient) -> tuple[int, int]:
     rows = _read_jsonl(OUTBOX_PATH)
     if not rows:
         return 0, 0
-    remaining: list[dict] = []
+    sent_sigs: set[str] = set()
+    dropped_sigs: set[str] = set()
+    mutated: dict[str, dict] = {}  # kept rows, with updated retry counts
     sent = 0
     for row in rows:
+        sig = _outbox_row_sig(row)
         to_user = row.get("to_user_id") or ""
         text = row.get("text") or ""
         image_path = row.get("image_path") or row.get("media_path") or ""
         ctx = row.get("context_token") or cached_context_token(to_user)
         if not ctx:
-            log(f"outbox: no context_token for {to_user} — keeping for later "
-                f"(need an inbound message from them first)")
             row["retries"] = int(row.get("retries") or 0) + 1
             if row["retries"] <= 3:
-                remaining.append(row)
+                mutated[sig] = row
+                log(f"outbox: no context_token for {to_user} — keeping for later "
+                    f"(need an inbound message from them first, retry {row['retries']}/3)")
+            else:
+                dropped_sigs.add(sig)
+                _append_jsonl(SENT_PATH, {**row, "sent_at": utcnow_iso(), "status": "dropped"})
+                log(f"outbox: dropping row for {to_user} — no context_token after 3 drains")
             continue
         try:
             if image_path:
@@ -839,15 +920,28 @@ def _drain_outbox_inner(client: ILinkClient) -> tuple[int, int]:
                                     client_id=row.get("key") or None)
                 log(f"outbox: sent to {to_user} ({len(text)} chars)")
             sent += 1
+            sent_sigs.add(sig)
             _append_jsonl(SENT_PATH, {**row, "sent_at": utcnow_iso(), "status": "sent"})
         except Exception as e:  # noqa: BLE001 — one bad row must not kill the loop
             log(f"outbox: send to {to_user} failed ({e}); keeping for retry")
             row["retries"] = int(row.get("retries") or 0) + 1
             row["last_error"] = str(e)[:200]
             if row["retries"] <= 3:
-                remaining.append(row)
+                mutated[sig] = row
             else:
+                dropped_sigs.add(sig)
                 _append_jsonl(SENT_PATH, {**row, "sent_at": utcnow_iso(), "status": "dropped"})
+    # Re-read the file instead of rewriting from the snapshot: a row the
+    # worker appended while this drain was sending must survive (audit #2).
+    # Only rows this drain actually sent or dropped are removed; kept rows
+    # keep their updated retry counts from `mutated`.
+    current = _read_jsonl(OUTBOX_PATH)
+    remaining: list[dict] = []
+    for r in current:
+        s = _outbox_row_sig(r)
+        if s in sent_sigs or s in dropped_sigs:
+            continue
+        remaining.append(mutated.get(s, r))
     _rewrite_jsonl(OUTBOX_PATH, remaining)
     return sent, len(remaining)
 
@@ -934,6 +1028,36 @@ def _daemon_refresh_typing(client: ILinkClient, last: float) -> float:
     return now
 
 
+def _trim_jsonl(path: Path, keep_lines: int = 1000) -> None:
+    """Keep only the last keep_lines rows of a JSONL file (bounded growth,
+    audit #10). No-op unless the file is well over the cap, so the common
+    case costs one read. Readers re-open the file each time, so replacing
+    the inode here is safe."""
+    rows = _read_jsonl(path)
+    if len(rows) <= keep_lines * 2:
+        return
+    _rewrite_jsonl(path, rows[-keep_lines:])
+    log(f"trimmed {path.name}: kept last {keep_lines} rows")
+
+
+def _rotate_poller_log(max_bytes: int = 2 * 1024 * 1024, keep_lines: int = 2000) -> None:
+    """In-place rotation of data/poller.log (audit #10). The poller writes
+    it via shell `>>` redirect (O_APPEND), so truncating in place is safe:
+    the writer's fd keeps appending at the new end. Replacing the inode
+    (mv) would NOT be safe — writes would go to the deleted file."""
+    try:
+        if POLLER_LOG.stat().st_size <= max_bytes:
+            return
+        lines = POLLER_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+    except (FileNotFoundError, OSError):
+        return
+    try:
+        POLLER_LOG.write_text("\n".join(lines[-keep_lines:]) + "\n", encoding="utf-8")
+        log(f"rotated poller.log: kept last {keep_lines} lines")
+    except OSError:
+        pass
+
+
 def _daemon_install_stop_handler(stop_flag: dict) -> None:
     """SIGTERM/SIGINT set a flag instead of killing mid-poll, so the loop
     can flush the merge buffer and exit cleanly."""
@@ -1018,9 +1142,7 @@ def _process_msgs(msgs: list, merge: MergeBuffer, allow_from: list[str],
             continue
         from_user = msg.get("from_user_id") or ""
         text, _ = extract_text(msg)
-        dedup_key = hashlib.sha256(
-            f"{from_user}|{msg.get('context_token') or ''}|{text}".encode("utf-8")
-        ).hexdigest()
+        dedup_key = dedup_key_for(from_user, msg.get("context_token") or "", text)
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
@@ -1034,8 +1156,7 @@ def _process_msgs(msgs: list, merge: MergeBuffer, allow_from: list[str],
         if not text:
             log(f"skip: empty/non-text message from {from_user} (see notes in raw)")
             continue
-        flushed = merge.add(msg)
-        if flushed:
+        for flushed in merge.add(msg):
             enqueue_pending(flushed)
             if echo_client:
                 _echo_reply(echo_client, flushed)
@@ -1054,19 +1175,29 @@ def cmd_poll(args) -> int:
     cfg = load_config()
     allow_from = cfg.get("allow_from") or []
     if not allow_from:
-        log("WARN: allow_from is empty in config.json — ANY WeChat user who "
-            "messages this bot will be queued. Set allow_from to your own id.")
+        log("ERROR: allow_from is empty in config.json — NO WeChat user will "
+            "be queued (fail-closed). Set allow_from to your own id.")
     merge_window = float(args.merge_window or cfg.get("merge_window_seconds")
                          or DEFAULT_MERGE_WINDOW_SECONDS)
     client = make_client_from_credentials()
-    merge = MergeBuffer(merge_window)
+    merge = MergeBuffer(merge_window, persist_path=MERGE_BUFFER_PATH)
+    # Seed the dedup set from messages already queued (pending/processing):
+    # a crash after queueing but before the cursor was saved re-fetches
+    # those messages, and the in-memory set alone would not catch them
+    # (audit #4). Only queued messages are seeded — already-answered ones
+    # (processed.jsonl) are NOT, so a genuine repeat of an old text is
+    # still answered instead of being mistaken for a re-fetch.
     seen: set[str] = set()
+    for _p in (PENDING_PATH, PROCESSING_PATH):
+        for _row in _read_jsonl(_p):
+            seen.update(_row.get("dedup_keys") or [])
     buf = load_sync_buf()
     # Daemon mode: hold one long-poll continuously (started and supervised
     # by the hook watchdog). --once always wins over --daemon.
     daemon = bool(getattr(args, "daemon", False)) and not args.once
     stop_flag = {"stop": False}
     last_typing = 0.0
+    last_trim = 0.0
     status_state = ""
     if daemon:
         lock_f = _daemon_acquire_lock()
@@ -1124,15 +1255,36 @@ def cmd_poll(args) -> int:
                 _typing_start(client, record)
                 if args.echo:
                     _echo_reply(client, record)
+            if daemon:
+                # Fresh heartbeat BEFORE the drain: a slow drain (or a
+                # slow typing refresh) must not starve the heartbeat and
+                # make the watchdog think this poller died (audit #7).
+                _daemon_heartbeat()
+                now = time.time()
+                if now - last_trim >= 3600:
+                    last_trim = now
+                    _trim_jsonl(SENT_PATH)
+                    _trim_jsonl(PROCESSED_PATH)
+                    _trim_jsonl(CHAT_HISTORY_PATH)
+                    _rotate_poller_log()
             sent, kept = drain_outbox(client)
             if sent:
                 log(f"outbox: sent {sent}, {kept} remaining")
             # Only advance the cursor AFTER processing, so a crash mid-batch
             # re-fetches the same messages next run (dedupe handles repeats)
-            # instead of silently dropping them.
+            # instead of silently dropping them. Messages still inside the
+            # merge window are safe: the buffer is durable on disk now
+            # (audit #3), and a re-fetch is caught by `seen`.
             if new_buf and new_buf != buf:
                 buf = new_buf
                 save_sync_buf(buf)
+                # The cursor advanced, so the server will never re-deliver
+                # the messages in `seen`. Clear it: otherwise a genuine
+                # repeat of an earlier text ("好", "在吗") later in the
+                # same poller lifetime would be dropped as a duplicate
+                # (audit #4). Re-fetch dedup is re-seeded from disk on
+                # the next start if a crash happens.
+                seen.clear()
             if daemon:
                 _daemon_heartbeat()
                 last_typing = _daemon_refresh_typing(client, last_typing)
@@ -1203,6 +1355,36 @@ def cmd_typing(args) -> int:
         client.send_typing(args.to, ctx, status=status)
     except Exception:  # noqa: BLE001 — typing is cosmetic; ignore all failures
         pass
+    return 0
+
+
+def cmd_append_outbox(_args) -> int:
+    """Append one row to data/outbox.jsonl UNDER the outbox lock.
+
+    The row (a JSON object) is read from stdin. This is the ONLY way the
+    hook worker may append to outbox: a bare shell append races with a
+    concurrent drain, whose rewrite would silently drop the new row
+    (audit #2). Usage:
+        python3 ilink.py append-outbox <<'EOF'
+        {"to_user_id": "...", "text": "...", "key": "<pending id>"}
+        EOF
+    """
+    try:
+        row = json.loads(sys.stdin.read())
+    except Exception as e:  # noqa: BLE001
+        print(f"append-outbox: invalid JSON on stdin ({e})", file=sys.stderr)
+        return 1
+    if not isinstance(row, dict) or not row.get("key") or not row.get("to_user_id"):
+        print("append-outbox: row needs 'key' and 'to_user_id'", file=sys.stderr)
+        return 1
+    lock_path = DATA_DIR / "outbox.lock"
+    with open(lock_path, "w") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+        try:
+            _append_jsonl(OUTBOX_PATH, row)
+        finally:
+            fcntl.flock(lock_f, fcntl.LOCK_UN)
+    log(f"append-outbox: queued {row['key']} for {row['to_user_id']}")
     return 0
 
 
@@ -1278,6 +1460,9 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("drain-outbox", help="send everything in data/outbox.jsonl once, then exit")
 
+    sub.add_parser("append-outbox", help="append one JSON row from stdin to "
+                   "data/outbox.jsonl under the outbox lock (worker use only)")
+
     sub.add_parser("status", help="show login / queue / cached-token status (token redacted)")
 
     args = parser.parse_args(argv)
@@ -1294,6 +1479,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_send_image(args)
         if args.cmd == "drain-outbox":
             return cmd_drain_outbox(args)
+        if args.cmd == "append-outbox":
+            return cmd_append_outbox(args)
         if args.cmd == "typing":
             return cmd_typing(args)
         if args.cmd == "status":
