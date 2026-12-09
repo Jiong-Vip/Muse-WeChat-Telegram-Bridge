@@ -23,6 +23,7 @@ PROC="$BRIDGE/data/processing.jsonl"
 POLLER_PID="$BRIDGE/data/poller.pid"
 POLLER_HB="$BRIDGE/data/poller.heartbeat.json"
 POLLER_STATUS="$BRIDGE/data/poller.status.json"
+POLLER_LOCK="$BRIDGE/data/poller.lock"
 POLLER_LOG="$BRIDGE/data/poller.log"
 CREDS="$BRIDGE/data/credentials.json"
 STATE_DIR="$HOME/hooks/state"
@@ -43,9 +44,19 @@ mkdir -p "$STATE_DIR"
 
 exec 9>"$STATE_DIR/wechat-pending.lock"
 if ! flock -n 9; then
+  # Report a decision even on lock contention: exiting silently is
+  # recorded as a failed round (audit #16).
+  silent "hook lock busy, another round is running" '{}'
   exit 0
 fi
 touch "$HEARTBEAT"
+
+poller_lock_held() {
+  # True (0) when the poller's single-instance lock is currently held:
+  # the poller process is alive, even if its heartbeat is stale. A
+  # subshell takes fd 9 on the lock file and tries a non-blocking flock.
+  ( flock -n 9 || exit 0; exit 1 ) 9>"$POLLER_LOCK" 2>/dev/null
+}
 
 poller_status() { jq -r '.state // ""' "$POLLER_STATUS" 2>/dev/null || echo ""; }
 poller_status_ts() {
@@ -70,7 +81,7 @@ poller_alive() {
 
 # Restart burst guard: at most 5 restarts per 10 minutes; beyond that the
 # poller is crashing on something a restart cannot fix, so stop churning
-# and let the poll_failing alert tell 主人 instead.
+# and let the poll_failing alert tell the user instead.
 restart_allowed() {
   local count win
   count=$(jq -r '.count // 0' "$RESTARTS" 2>/dev/null || echo 0)
@@ -90,7 +101,17 @@ start_poller() {
   # the daemon would inherit the exclusive flock and every later hook
   # round would fail to take the lock (and exit without a decision).
   setsid nohup python3 "$BRIDGE/ilink.py" poll --daemon >> "$POLLER_LOG" 2>&1 < /dev/null 9>&- &
-  log "started resident poller (launcher pid $!)"
+  local launcher_pid=$!
+  log "started resident poller (launcher pid $launcher_pid)"
+  # Verify the new process actually came up (audit #7): a fire-and-forget
+  # start that silently exits (e.g. lock contention) used to be logged
+  # as a success. A failed start is retried by the next round.
+  sleep 2
+  if poller_alive; then
+    log "resident poller verified alive (pid $(cat "$POLLER_PID" 2>/dev/null || echo ?))"
+  else
+    log "WARNING: resident poller did not come up within 2s (launcher pid $launcher_pid); next round will retry"
+  fi
 }
 
 if [ "$DRY" = "1" ]; then
@@ -104,17 +125,6 @@ if [ "$DRY" = "1" ]; then
     silent "dry-run: would start resident poller" '{}'
   fi
   exit 0
-fi
-
-# Stale processing recovery. Use -cmin (mv refreshes ctime; mtime is the
-# message's original time, so -mmin would misjudge a just-claimed batch).
-# Only recover when pending is empty, or mv would overwrite the queued batch.
-# Clear the wake hash too: otherwise the hash dedup below would refuse to
-# wake the recovered batch and it would sit until a new message arrives.
-if [ -f "$PROC" ] && [ ! -s "$PENDING" ] && [ -n "$(find "$PROC" -cmin +10 2>/dev/null || true)" ]; then
-  mv "$PROC" "$PENDING"
-  rm -f "$STATE_FILE"
-  log "recovered stale processing file to pending"
 fi
 
 warm_alive() {
@@ -148,7 +158,9 @@ handle_pending() {
   [ -s "$PENDING" ] || { silent "no pending WeChat messages" '{}'; return 0; }
   count=$(wc -l < "$PENDING" | tr -d ' ')
   [ "$count" -gt 0 ] || { silent "no pending WeChat messages" '{}'; return 0; }
-  python3 "$BRIDGE/ilink.py" drain-outbox >/dev/null 2>&1 || true
+  # Bound the drain: without a timeout a multi-row send could hold the
+  # hook lock so long the next round fails to take it (audit #16).
+  timeout 60 python3 "$BRIDGE/ilink.py" drain-outbox >/dev/null 2>&1 || true
   sender=$(head -1 "$PENDING" | jq -r '.from_user_id // empty' 2>/dev/null || true)
   if sender_allowed "$sender"; then
     python3 "$BRIDGE/ilink.py" typing --to "$sender" start >/dev/null 2>&1 || true
@@ -178,6 +190,20 @@ handle_pending() {
   wake "new WeChat message(s) in pending queue" "{\"pending_count\": $count}"
 }
 
+# Stale processing recovery (audit #1). The old code only recovered when
+# pending was EMPTY, while handle_pending returns early whenever PROC
+# exists — a dead worker plus any new message deadlocked the channel
+# forever. Now: recover whenever the batch is stale (>10 min by ctime;
+# mtime is the message's original time, so -mmin would misjudge a
+# just-claimed batch), APPEND (never mv — mv would overwrite a non-empty
+# pending file), and only when no warm worker is on duty. Clear the wake
+# hash too, or the hash dedup would refuse to wake the recovered batch.
+if [ -f "$PROC" ] && [ -n "$(find "$PROC" -cmin +10 2>/dev/null || true)" ] && ! warm_alive; then
+  cat "$PROC" >> "$PENDING"
+  rm -f "$PROC" "$STATE_FILE"
+  log "recovered stale processing file to pending (appended)"
+fi
+
 # Supervise the resident poller. A token-expired poller is never restarted
 # (the token is dead); a fresh login is detected via the credentials file
 # being newer than the poller status, and an hourly re-probe covers the
@@ -186,11 +212,15 @@ POLLER_OK=0
 STATUS=$(poller_status)
 if poller_alive; then
   POLLER_OK=1
+elif poller_lock_held; then
+  # The pid/heartbeat say dead, but the poller still holds its lock: it
+  # is alive and just slow (a long drain or typing refresh can stall the
+  # heartbeat past the 60s threshold). Restarting now would fail AND burn
+  # a burst slot (audit #7) — leave it alone and let the next round judge.
+  log "poller lock held (alive but slow); not restarting"
 elif [ "$STATUS" = "token_expired" ] && { [ "$CREDS" -nt "$POLLER_STATUS" ] || [ $((NOW - $(poller_status_ts))) -ge 3600 ]; }; then
   log "token expired but credentials renewed (or re-probe due); restarting poller"
-  rm -f "$POLLER_STATUS"
-  STATUS=""
-  if restart_allowed; then start_poller; fi
+  if restart_allowed; then rm -f "$POLLER_STATUS"; STATUS=""; start_poller; fi
 elif [ "$STATUS" = "token_expired" ]; then
   : # dead token: alert below, no restart
 elif restart_allowed; then
