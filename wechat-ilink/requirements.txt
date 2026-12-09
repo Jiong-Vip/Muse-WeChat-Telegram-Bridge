@@ -1,0 +1,3 @@
+# Text polling: stdlib only.
+# Image sending: AES-128-ECB via cryptography.
+cryptography
