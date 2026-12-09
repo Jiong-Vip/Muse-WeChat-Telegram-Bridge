@@ -27,7 +27,7 @@ try:
 except Exception:
     pass
 
-TG_API = Path(__file__).resolve().parent / "telegram_api.py"
+TG_API = Path.home() / "workspace/custom-connectors/custom.telegram/bin/telegram_api.py"
 BASE_DIR = Path(os.environ.get("TG_HOME", Path(__file__).resolve().parent))
 DATA_DIR = BASE_DIR / "data"
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -39,6 +39,7 @@ PROCESSED_PATH = DATA_DIR / "processed.jsonl"
 SENT_PATH = DATA_DIR / "sent.jsonl"
 HISTORY_PATH = DATA_DIR / "chat_history.jsonl"
 UNKNOWN_PATH = DATA_DIR / "unknown_senders.json"
+MERGE_BUFFER_PATH = DATA_DIR / "merge_buffer.json"
 
 DEFAULT_MERGE_WINDOW_SECONDS = 3
 DEFAULT_CHUNK_SIZE = 4000
@@ -48,6 +49,7 @@ MAX_RETRIES = 3
 # getUpdates long-poll continuously; the hook watchdog supervises it via
 # the pidfile + heartbeat and restarts it when it dies.
 POLLER_PIDFILE = DATA_DIR / "poller.pid"
+POLLER_LOG = DATA_DIR / "poller.log"
 POLLER_LOCK = DATA_DIR / "poller.lock"
 POLLER_HEARTBEAT = DATA_DIR / "poller.heartbeat.json"
 POLLER_STATUS = DATA_DIR / "poller.status.json"
@@ -155,9 +157,10 @@ def call_api(method: str, payload: dict | None = None, timeout: int = 40) -> dic
 
 
 def send_message(chat_id: int, text: str) -> None:
-    for chunk in split_text(text):
+    chunks = split_text(text)  # split once, not once per chunk (audit #12)
+    for chunk in chunks:
         call_api("sendMessage", {"chat_id": chat_id, "text": chunk})
-        if len(split_text(text)) > 1:
+        if len(chunks) > 1:
             time.sleep(0.3)
 
 
@@ -191,15 +194,29 @@ def send_video(chat_id: int, video_path: Path, caption: str | None = None) -> No
 
 def send_typing(chat_id: int) -> None:
     try:
-        call_api("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=15)
+        # Typing is cosmetic: keep the timeout short so a slow network
+        # cannot stall the poll loop and starve the heartbeat (audit #7).
+        call_api("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=5)
     except Exception:
         pass  # typing is cosmetic
 
 
 # ---------------------------------------------------------------- queues
 
+def _outbox_row_sig(row: dict) -> str:
+    """Stable identity for one outbox row: its idempotency key, or the whole
+    row content when no key is present."""
+    return str(row.get("key") or json.dumps(row, sort_keys=True, ensure_ascii=False))
+
+
 def drain_outbox() -> tuple[int, int]:
-    """Send everything in data/outbox.jsonl. Returns (sent, failed-kept)."""
+    """Send everything in data/outbox.jsonl. Returns (sent, failed-kept).
+
+    Takes an exclusive file lock so the hook's drain and the worker's
+    drain after writing outbox can never read/send the same rows twice.
+    Appends by the worker must go through `append-outbox`, which takes
+    the same lock; the re-read below is the second line of defence.
+    """
     import fcntl
     lock_path = DATA_DIR / "outbox.lock"
     with open(lock_path, "w") as lock_f:
@@ -214,14 +231,22 @@ def _drain_outbox_inner() -> tuple[int, int]:
     rows = _read_jsonl(OUTBOX_PATH)
     if not rows:
         return 0, 0
-    remaining: list[dict] = []
+    sent_sigs: set[str] = set()
+    dropped_sigs: set[str] = set()
+    mutated: dict[str, dict] = {}  # kept rows, with updated retry counts
     sent = 0
     for row in rows:
+        sig = _outbox_row_sig(row)
         chat_id = row.get("chat_id")
         text = row.get("text") or ""
         image_path = row.get("image_path") or row.get("media_path") or ""
         video_path = row.get("video_path") or ""
         if not chat_id:
+            # Was a silent `continue` — the row vanished with no trace
+            # (audit #8). Log it and record the drop.
+            dropped_sigs.add(sig)
+            _append_jsonl(SENT_PATH, {**row, "sent_at": utcnow_iso(), "status": "dropped"})
+            log(f"outbox: dropping row with no chat_id: {str(row)[:200]}")
             continue
         try:
             if video_path:
@@ -240,49 +265,108 @@ def _drain_outbox_inner() -> tuple[int, int]:
                 send_message(chat_id, text)
                 log(f"outbox: sent to {chat_id} ({len(text)} chars)")
             sent += 1
+            sent_sigs.add(sig)
             _append_jsonl(SENT_PATH, {**row, "sent_at": utcnow_iso(), "status": "sent"})
         except Exception as e:  # noqa: BLE001 — one bad row must not kill the loop
             log(f"outbox: send to {chat_id} failed ({e}); keeping for retry")
             row["retries"] = int(row.get("retries") or 0) + 1
             row["last_error"] = str(e)[:200]
             if row["retries"] <= MAX_RETRIES:
-                remaining.append(row)
+                mutated[sig] = row
             else:
+                dropped_sigs.add(sig)
                 _append_jsonl(SENT_PATH, {**row, "sent_at": utcnow_iso(), "status": "dropped"})
+    # Re-read the file instead of rewriting from the snapshot: a row the
+    # worker appended while this drain was sending must survive (audit #2).
+    # Only rows this drain actually sent or dropped are removed; kept rows
+    # keep their updated retry counts from `mutated`.
+    current = _read_jsonl(OUTBOX_PATH)
+    remaining: list[dict] = []
+    for r in current:
+        s = _outbox_row_sig(r)
+        if s in sent_sigs or s in dropped_sigs:
+            continue
+        remaining.append(mutated.get(s, r))
     _rewrite_jsonl(OUTBOX_PATH, remaining)
     return sent, len(remaining)
 
 
 class MergeBuffer:
-    """Merge consecutive messages from the same chat within a short window."""
+    """Merge consecutive messages from the same chat within a short window.
 
-    def __init__(self, window_seconds: float):
+    The slot is DURABLE (audit #3/#5): it is persisted to
+    data/merge_buffer.json on every mutation and reloaded on startup, so
+    a message that arrived but is still inside the merge window survives
+    a crash or VM restart even though the offset may already have moved
+    past it. A re-delivered update whose message_id is already in the
+    slot is skipped instead of being merged twice.
+    """
+
+    def __init__(self, window_seconds: float, persist_path: Path | None = None):
         self.window = window_seconds
+        self.persist_path = persist_path
         self.slot: dict | None = None
         self.slot_until: float = 0.0
+        self._load()
+
+    def _load(self) -> None:
+        if not self.persist_path:
+            return
+        try:
+            data = json.loads(self.persist_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            return
+        if isinstance(data, dict) and isinstance(data.get("slot"), dict):
+            self.slot = data["slot"]
+            self.slot_until = float(data.get("slot_until") or 0)
+            log("merge buffer restored: 1 message slot pending")
+
+    def _save(self) -> None:
+        if not self.persist_path:
+            return
+        try:
+            tmp = self.persist_path.with_suffix(self.persist_path.suffix + ".tmp")
+            tmp.write_text(json.dumps(
+                {"slot": self.slot, "slot_until": self.slot_until},
+                ensure_ascii=False), encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.persist_path)
+        except OSError as e:
+            log(f"WARN: could not persist merge buffer ({e})")
+
+    def empty(self) -> bool:
+        return self.slot is None
 
     def add(self, msg: dict) -> dict | None:
         now = time.time()
         if self.slot and self.slot["chat_id"] == msg["chat_id"] and now < self.slot_until:
+            # Re-delivery of an update already in the slot (offset had
+            # moved past it before the crash): skip, don't merge twice.
+            if msg.get("message_id") in (self.slot.get("message_ids") or []):
+                return None
             self.slot["text"] += "\n" + msg["text"]
             self.slot["merged_count"] += 1
             self.slot["message_ids"].append(msg["message_id"])
             self.slot_until = now + self.window
+            self._save()
             return None
         flushed = self.slot
         self.slot = {**msg, "merged_count": 1, "message_ids": [msg["message_id"]]}
         self.slot_until = now + self.window
+        self._save()
         return flushed
 
     def due(self) -> list[dict]:
         if self.slot and time.time() >= self.slot_until:
             out, self.slot = self.slot, None
+            self._save()
             return [out]
         return []
 
     def flush_all(self) -> list[dict]:
         if self.slot:
             out, self.slot = self.slot, None
+            self._save()
             return [out]
         return []
 
@@ -315,8 +399,13 @@ def load_offset() -> int:
 
 
 def save_offset(offset: int) -> None:
+    # Atomic write (tmp + os.replace): a crash mid-write must not leave a
+    # truncated offset behind (audit #9). A corrupt offset used to reset
+    # to 0 and re-deliver everything.
     OFFSET_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OFFSET_PATH.write_text(str(offset), encoding="utf-8")
+    tmp = OFFSET_PATH.with_suffix(OFFSET_PATH.suffix + ".tmp")
+    tmp.write_text(str(offset), encoding="utf-8")
+    os.replace(tmp, OFFSET_PATH)
 
 
 # ---------------------------------------------------------------- resident poller (daemon mode)
@@ -395,6 +484,36 @@ def _daemon_refresh_typing(last: float) -> float:
     return now
 
 
+def _trim_jsonl(path: Path, keep_lines: int = 1000) -> None:
+    """Keep only the last keep_lines rows of a JSONL file (bounded growth,
+    audit #10). No-op unless the file is well over the cap, so the common
+    case costs one read. Readers re-open the file each time, so replacing
+    the inode here is safe."""
+    rows = _read_jsonl(path)
+    if len(rows) <= keep_lines * 2:
+        return
+    _rewrite_jsonl(path, rows[-keep_lines:])
+    log(f"trimmed {path.name}: kept last {keep_lines} rows")
+
+
+def _rotate_poller_log(max_bytes: int = 2 * 1024 * 1024, keep_lines: int = 2000) -> None:
+    """In-place rotation of data/poller.log (audit #10). The poller writes
+    it via shell `>>` redirect (O_APPEND), so truncating in place is safe:
+    the writer's fd keeps appending at the new end. Replacing the inode
+    (mv) would NOT be safe — writes would go to the deleted file."""
+    try:
+        if POLLER_LOG.stat().st_size <= max_bytes:
+            return
+        lines = POLLER_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+    except (FileNotFoundError, OSError):
+        return
+    try:
+        POLLER_LOG.write_text("\n".join(lines[-keep_lines:]) + "\n", encoding="utf-8")
+        log(f"rotated poller.log: kept last {keep_lines} lines")
+    except OSError:
+        pass
+
+
 def _daemon_install_stop_handler(stop_flag: dict) -> None:
     """SIGTERM/SIGINT set a flag instead of killing mid-poll, so the loop
     can flush the merge buffer and exit cleanly."""
@@ -425,7 +544,7 @@ def cmd_poll(args) -> int:
         log("no owner bound yet — the first person to message the bot becomes the owner")
     merge_window = float(args.merge_window or cfg.get("merge_window_seconds")
                          or DEFAULT_MERGE_WINDOW_SECONDS)
-    merge = MergeBuffer(merge_window)
+    merge = MergeBuffer(merge_window, persist_path=MERGE_BUFFER_PATH)
     seen = load_seen_ids()
     offset = load_offset()
     # Daemon mode: hold one long-poll continuously (started and supervised
@@ -433,6 +552,7 @@ def cmd_poll(args) -> int:
     daemon = bool(getattr(args, "daemon", False)) and not args.once
     stop_flag = {"stop": False}
     last_typing = 0.0
+    last_trim = 0.0
     status_state = ""
     if daemon:
         lock_f = _daemon_acquire_lock()
@@ -491,6 +611,9 @@ def cmd_poll(args) -> int:
                 seen.add(msg_id)
                 text, notes = extract_text(message)
                 if not text:
+                    # Was a silent skip (audit #12): a location, contact
+                    # or sticker-only message was dropped without a trace.
+                    log(f"skip: no text in message {msg_id} (location/contact/sticker?)")
                     continue
                 if not owner:
                     owner = chat_id
@@ -526,11 +649,28 @@ def cmd_poll(args) -> int:
             for record in merge.due():
                 _enqueue_pending(record)
             if args.once:
-                # Flush whatever is still buffered so --once is observable
-                # and nothing is lost (the offset below is already saved).
+                # Flush whatever is still buffered so --once is observable.
                 for record in merge.flush_all():
                     _enqueue_pending(record)
-            save_offset(offset)
+            # Only advance the offset when the merge slot is empty: an
+            # update whose message is still inside the merge window must
+            # not be skipped over (audit #3/#5). Holding the offset costs
+            # a re-fetch, not a loss — re-delivery is deduped by `seen`
+            # and by the slot's own message_ids.
+            if merge.empty():
+                save_offset(offset)
+            if daemon:
+                # Fresh heartbeat BEFORE the drain: a slow drain must not
+                # starve the heartbeat and make the watchdog think this
+                # poller died (audit #7).
+                _daemon_heartbeat()
+                now = time.time()
+                if now - last_trim >= 3600:
+                    last_trim = now
+                    _trim_jsonl(SENT_PATH)
+                    _trim_jsonl(PROCESSED_PATH)
+                    _trim_jsonl(HISTORY_PATH)
+                    _rotate_poller_log()
             sent, kept = drain_outbox()
             if sent or kept:
                 log(f"drained outbox: sent {sent}, kept {kept}")
@@ -556,6 +696,37 @@ def _enqueue_pending(record: dict) -> None:
         send_typing(record["chat_id"])  # user sees "typing..." within seconds
     except Exception:
         pass
+
+
+def cmd_append_outbox(_args) -> int:
+    """Append one row to data/outbox.jsonl UNDER the outbox lock.
+
+    The row (a JSON object) is read from stdin. This is the ONLY way the
+    hook worker may append to outbox: a bare shell append races with a
+    concurrent drain, whose rewrite would silently drop the new row
+    (audit #2). Usage:
+        python3 telegram.py append-outbox <<'EOF'
+        {"chat_id": 123456789, "text": "...", "key": "<pending id>"}
+        EOF
+    """
+    import fcntl
+    try:
+        row = json.loads(sys.stdin.read())
+    except Exception as e:  # noqa: BLE001
+        print(f"append-outbox: invalid JSON on stdin ({e})", file=sys.stderr)
+        return 1
+    if not isinstance(row, dict) or not row.get("key") or not row.get("chat_id"):
+        print("append-outbox: row needs 'key' and 'chat_id'", file=sys.stderr)
+        return 1
+    lock_path = DATA_DIR / "outbox.lock"
+    with open(lock_path, "w") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+        try:
+            _append_jsonl(OUTBOX_PATH, row)
+        finally:
+            fcntl.flock(lock_f, fcntl.LOCK_UN)
+    log(f"append-outbox: queued {row['key']} for chat {row['chat_id']}")
+    return 0
 
 
 def cmd_drain_outbox(_args) -> int:
@@ -624,6 +795,9 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("drain-outbox", help="send everything in data/outbox.jsonl once, then exit")
 
+    sub.add_parser("append-outbox", help="append one JSON row from stdin to "
+                   "data/outbox.jsonl under the outbox lock (worker use only)")
+
     p_send = sub.add_parser("send", help="send one text message")
     p_send.add_argument("--chat-id", type=int, default=None)
     p_send.add_argument("--text", required=True)
@@ -644,6 +818,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_poll(args)
         if args.cmd == "drain-outbox":
             return cmd_drain_outbox(args)
+        if args.cmd == "append-outbox":
+            return cmd_append_outbox(args)
         if args.cmd == "send":
             return cmd_send(args)
         if args.cmd == "send-photo":
