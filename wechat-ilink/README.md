@@ -129,7 +129,7 @@ AES-128-ECB 加密 → POST 到 CDN（优先用返回的 `upload_full_url`，
 }
 ```
 
-- `allow_from`：白名单。`setup` 扫码登录成功后自动写成当前登录的微信号，并删掉旧的，换绑后不用手改。空着等于任何人发消息都会进队列、被 Muse 回复，所以不要长期空着。
+- `allow_from`：白名单。`setup` 扫码登录成功后自动写成当前登录的微信号，并删掉旧的，换绑后不用手改。空着等于不允许任何人（fail-closed，2026-12-09 审计改的；以前是空着等于任何人都能进队列）。
 - `merge_window_seconds`：同一人连续发消息，多久内合并成一条 pending
   记录，默认 3 秒（原先 8 秒，配合即时回复改小了）。
 
@@ -239,3 +239,31 @@ pending 并立刻点亮 typing（有待处理或正在处理的消息时每 4 �
 常驻进程。部署时曾踩坑：看门狗启动常驻进程时没关掉 hook 锁的 fd，常驻进程
 继承了排他锁，导致之后每轮 hook 都抢不到锁直接退出——修法是在启动命令后加
 `9>&-`。
+
+## 代码审计修复（2026-12-09）
+
+2026-12-09 下午做了一次只读代码审计，发现 3 个严重 + 5 个重要 + 8 个轻微
+问题，全部已修（备份在 `~/workspace/.backup-20261209-auditfix/`）：
+
+- 看门狗死锁：stale processing 恢复以前只在 pending 为空时才做，而
+  handle_pending 看到 processing 存在就直接返回——worker 死后又有新消息进来
+  就永久卡死。现在恢复改成追加（`cat >>`，不用 `mv`）且不限 pending 是否为空，
+  还加了“没有 warm worker 在岗”才回收的保护。
+- drain 竞态：drain 以前用旧快照全量重写 outbox，worker 同一刻追加的回复会被
+  覆盖掉。现在 worker 只能用 `ilink.py append-outbox`（持 outbox 锁追加）写
+  outbox；drain 重写前会重读文件，只删自己实际发出或丢弃的行。
+- 游标窗口：消息在 3 秒合并窗口内还只在内存里，游标已经保存了，进程这时死掉
+  就永久丢消息。现在合并缓冲落盘（`data/merge_buffer.json`，0600），重启后
+  恢复；pending 记录带 `dedup_keys`，重启后重取的消息能被去重；游标每推进一
+  次就清空内存去重集，同一会话里重复发相同文字不会再被误杀。
+- 白名单 fail-closed：`allow_from` 为空现在拒绝所有人（以前是允许所有人）。
+- 看门狗假重启：心跳过期但 poller 锁还在，说明进程活着只是慢（长 drain 或
+  typing 刷新拖住了循环），不再重启、不烧 burst 配额；启动后 2 秒验证进程是
+  否真的起来了；typing 的 getconfig/sendtyping 超时从 10 秒改成 5 秒，心跳
+  在 drain 之前先写一次。
+- 静默丢弃：没 context_token 的行重试 3 次后现在会记一条 dropped 到 sent.jsonl
+  再消失；游标文件改成原子写；日志不再拼服务端完整响应。
+- 日志和历史文件现在会轮转：poller.log 超 2MB 留最后 2000 行，sent /
+  processed / chat_history 超 2000 行留最后 1000 行（常驻进程每小时检查一次）。
+- worker 提示词：stale processing 判断改成 ctime（不要用 mtime），恢复用追加
+  不用 mv；写 outbox 必须用 `append-outbox` 命令。
