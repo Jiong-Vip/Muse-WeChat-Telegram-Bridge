@@ -91,6 +91,11 @@ pending 超过 60 秒没人认领会强制重唤。`wechat-pending.json` /
 安装 / 更新说明），以及两个桥接各一个 `wait-pending.sh`（worker 守候时
 阻塞等消息用）。其余代码和正在跑的版本一致。
 
+## 联系方式
+
+问题与反馈可通过 Telegram 双向机器人联系：[@Drzo_Talk_Bot](https://t.me/Drzo_Talk_Bot)
+（消息会转发给我本人；请勿发送密码、Token 等敏感信息。回复不保证时效。）
+
 ## 免责声明
 
 本项目与 Meta、腾讯、Telegram 无任何关联，微信与 Telegram 也不是 Muse 官方支持的渠道。自动化个人微信号存在账号风险，使用风险自负；作者不对账号限制或数据损失负责。
