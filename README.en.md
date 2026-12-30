@@ -104,6 +104,11 @@ are `hooks/*.json` (owner name replaced with a generic term — change it to
 your own), `INSTALL.md`, and a `wait-pending.sh` per bridge (blocks while
 the worker stands by). Everything else matches the running version.
 
+## Contact
+
+Questions and feedback via the Telegram two-way bot: [@Drzo_Talk_Bot](https://t.me/Drzo_Talk_Bot)
+(Messages are forwarded to me personally; never send passwords, tokens, or other secrets. Replies are best-effort.)
+
 ## Disclaimer
 
 This project is not affiliated with Meta, Tencent, or Telegram, and WeChat /
