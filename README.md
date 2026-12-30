@@ -1,3 +1,5 @@
+<p align="center"><strong>简体中文</strong> | <a href="README.en.md">English</a></p>
+
 # 个人 Muse 的微信 / Telegram 桥接
 
 把个人的 Muse 接进微信和 Telegram，个人自用。两个渠道都只回主人一个人。
@@ -88,3 +90,11 @@ pending 超过 60 秒没人认领会强制重唤。`wechat-pending.json` /
 “主人”，用之前改成你自己的名字）和 `INSTALL.md`（给另一个 Muse 的
 安装 / 更新说明），以及两个桥接各一个 `wait-pending.sh`（worker 守候时
 阻塞等消息用）。其余代码和正在跑的版本一致。
+
+## 免责声明
+
+本项目与 Meta、腾讯、Telegram 无任何关联，微信与 Telegram 也不是 Muse 官方支持的渠道。自动化个人微信号存在账号风险，使用风险自负；作者不对账号限制或数据损失负责。
+
+## 许可
+
+[MITNC-1.1](LICENSE)（MIT + No Capture License，source-available，非 OSI 开源许可）。
